@@ -1,4 +1,5 @@
 const std = @import("std");
+const units_mod = @import("units.zig");
 
 /// Errors that can occur during UTF-16 operations
 pub const Utf16Error = error{
@@ -138,6 +139,8 @@ pub fn sanitizeWtf8ToUtf8(allocator: std.mem.Allocator, str: []const u8) ![]u8 {
 ///   "😀" -> 2 code units (surrogate pair)
 ///   "你好" -> 2 code units
 pub fn lengthUtf16(str: []const u8) usize {
+    if (units_mod.isAscii(str)) return str.len;
+
     var count: usize = 0;
     var i: usize = 0;
 
@@ -190,6 +193,7 @@ pub fn lengthUtf16(str: []const u8) usize {
 /// back to ECMAScript-compatible UTF-16 indices.
 pub fn byteIndexToUtf16(str: []const u8, byte_index: usize) Utf16Error!usize {
     if (byte_index > str.len) return error.IndexOutOfBounds;
+    if (units_mod.isAscii(str[0..byte_index])) return byte_index;
 
     var utf16_count: usize = 0;
     var i: usize = 0;
@@ -252,6 +256,11 @@ pub const Utf16Position = struct {
 /// Same as `utf16IndexToByte`, but also reports whether `utf16_index` is the
 /// low-surrogate half of a surrogate pair (see `Utf16Position`).
 pub fn utf16IndexToBytePos(str: []const u8, utf16_index: usize) Utf16Error!Utf16Position {
+    if (units_mod.isAscii(str)) {
+        if (utf16_index > str.len) return error.IndexOutOfBounds;
+        return .{ .byte_index = utf16_index, .is_low_surrogate = false };
+    }
+
     var utf16_count: usize = 0;
     var byte_index: usize = 0;
 
@@ -383,9 +392,31 @@ pub fn utf16IndexFromEndToByte(str: []const u8, count_from_end: usize) Utf16Erro
 /// this to return just that half, WTF-8-encoded, not the whole pair.
 pub fn utf16IndexFromEndToBytePos(str: []const u8, count_from_end: usize) Utf16Error!Utf16Position {
     if (count_from_end == 0) return error.IndexOutOfBounds;
+    if (units_mod.isAscii(str)) {
+        if (count_from_end > str.len) return error.IndexOutOfBounds;
+        return .{ .byte_index = str.len - count_from_end, .is_low_surrogate = false };
+    }
 
     var pos = str.len;
     var remaining = count_from_end;
+
+    // Align with forward lengthUtf16/utf16IndexToBytePos on truncated trailing
+    // UTF-8 sequences (e.g. "aaa\xE0b"): the earliest lead byte within the last
+    // 3 bytes whose declared sequence length exceeds str.len consumes the entire
+    // tail as a single UTF-16 unit.
+    const scan_start = str.len -| 3;
+    var t = scan_start;
+    while (t < str.len) : (t += 1) {
+        const cp_len = std.unicode.utf8ByteSequenceLength(str[t]) catch continue;
+        if (t + cp_len > str.len) {
+            if (remaining == 1) {
+                return .{ .byte_index = t, .is_low_surrogate = false };
+            }
+            remaining -= 1;
+            pos = t;
+            break;
+        }
+    }
 
     while (pos > 0) {
         const start = prevCodepointStart(str, pos);
@@ -417,6 +448,11 @@ pub fn utf16IndexFromEndToBytePos(str: []const u8, count_from_end: usize) Utf16E
 ///   codeUnitAt("😀", 0) -> 0xD83D (high surrogate)
 ///   codeUnitAt("😀", 1) -> 0xDE00 (low surrogate)
 pub fn codeUnitAt(str: []const u8, utf16_index: usize) Utf16Error!u16 {
+    if (units_mod.isAscii(str)) {
+        if (utf16_index >= str.len) return error.IndexOutOfBounds;
+        return str[utf16_index];
+    }
+
     const pos = try utf16IndexToBytePos(str, utf16_index);
     const byte_idx = pos.byte_index;
 

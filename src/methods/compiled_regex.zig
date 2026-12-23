@@ -3,7 +3,6 @@ const std = @import("std");
 const backend = @import("zregex");
 const units = @import("../core/units.zig");
 const utf16 = @import("../core/utf16.zig");
-const search = @import("search.zig");
 const Allocator = std.mem.Allocator;
 pub const ExecLimits = backend.ExecLimits;
 
@@ -136,12 +135,19 @@ pub const CompiledRegex = struct {
         if (!self.global) return error.GlobalFlagRequired;
         const subject = try PreparedSubject.init(self.allocator, input);
         defer subject.deinit();
+        const is_ascii = subject.data.len == input.len;
         var out: std.ArrayList(DetailedMatch) = .empty;
         defer out.deinit(self.allocator);
         errdefer for (out.items) |m| m.deinit();
+        var cursor: units.Cursor = .{ .data = input };
+        var cursor_pos: usize = 0;
         var position: usize = 0;
         while (try self.execAt(subject, position)) |m| {
-            const owned = try self.copyMatch(subject, m);
+            if (!is_ascii and m.index >= cursor_pos) {
+                cursor.skip(m.index - cursor_pos);
+                cursor_pos = m.index;
+            }
+            const owned = try self.copyMatchAt(subject, m, cursor, cursor_pos, is_ascii);
             errdefer owned.deinit();
             try out.append(self.allocator, owned);
             if (m.end == m.index) {
@@ -153,7 +159,21 @@ pub const CompiledRegex = struct {
     }
 
     fn copyMatch(self: *CompiledRegex, subject: PreparedSubject, view: MatchView) !DetailedMatch {
-        const match_text = try units.range(self.allocator, subject.input, view.index, view.end);
+        const is_ascii = subject.data.len == subject.input.len;
+        var cursor: units.Cursor = .{ .data = subject.input };
+        if (!is_ascii) cursor.skip(view.index);
+        return self.copyMatchAt(subject, view, cursor, view.index, is_ascii);
+    }
+
+    fn copyMatchAt(
+        self: *CompiledRegex,
+        subject: PreparedSubject,
+        view: MatchView,
+        base_cursor: units.Cursor,
+        base_u16: usize,
+        is_ascii: bool,
+    ) !DetailedMatch {
+        const match_text = try sliceFromCursor(self.allocator, subject.input, base_cursor, base_u16, view.index, view.end, is_ascii);
         errdefer self.allocator.free(match_text);
         const captures = try self.allocator.alloc(?[]u8, self.re.groupCount());
         @memset(captures, null);
@@ -166,7 +186,7 @@ pub const CompiledRegex = struct {
         for (indices, 0..) |*pair, i| {
             pair.* = if (view.slots[2 * i]) |a| .{ a, view.slots[2 * i + 1].? } else null;
             if (i != 0) if (pair.*) |range| {
-                captures[i - 1] = try units.range(self.allocator, subject.input, range[0], range[1]);
+                captures[i - 1] = try sliceFromCursor(self.allocator, subject.input, base_cursor, base_u16, range[0], range[1], is_ascii);
             };
         }
         const names = try self.allocator.alloc(NamedCapture, self.re.compiled.named_groups.len);
@@ -198,21 +218,26 @@ pub const CompiledRegex = struct {
     fn replaceImpl(self: *CompiledRegex, input: []const u8, replacement: []const u8, context: ?*anyopaque, callback: ?Replacer) ![]u8 {
         const subject = try PreparedSubject.init(self.allocator, input);
         defer subject.deinit();
+        const is_ascii = subject.data.len == input.len;
         var out: units.Builder = .{ .allocator = self.allocator };
         defer out.deinit();
+        var cursor: units.Cursor = .{ .data = input };
         var position: usize = 0;
         var previous: usize = 0;
         while (try self.execAt(subject, position)) |view| {
-            const found = try self.copyMatch(subject, view);
+            if (is_ascii) {
+                try out.list.appendSlice(self.allocator, input[previous..view.index]);
+            } else {
+                try units.appendRangeFromCursor(&out, &cursor, view.index - previous);
+            }
+            const found = try self.copyMatchAt(subject, view, cursor, view.index, is_ascii);
             defer found.deinit();
-            const prefix = try units.range(self.allocator, input, previous, view.index);
-            defer self.allocator.free(prefix);
-            try out.appendString(prefix);
             if (callback) |function| {
                 const replaced = try function(context, found, self.allocator);
                 defer self.allocator.free(replaced);
                 try out.appendString(replaced);
-            } else try expand(&out, replacement, found);
+            } else try expand(&out, replacement, found, subject.data.len, is_ascii);
+            if (!is_ascii) cursor.skip(view.end - view.index);
             previous = view.end;
             if (!self.global) break;
             if (view.end == view.index) {
@@ -220,9 +245,11 @@ pub const CompiledRegex = struct {
                 position = self.re.advanceIndex(.{ .utf16 = subject.data }, view.end);
             } else position = view.end;
         }
-        const suffix = try units.range(self.allocator, input, previous, subject.data.len);
-        defer self.allocator.free(suffix);
-        try out.appendString(suffix);
+        if (is_ascii) {
+            try out.list.appendSlice(self.allocator, input[previous..]);
+        } else {
+            try units.appendRangeFromCursor(&out, &cursor, subject.data.len - previous);
+        }
         return out.finish();
     }
 
@@ -244,6 +271,8 @@ pub const CompiledRegex = struct {
             try appendPiece(&out, allocator, try allocator.dupe(u8, input));
             return out.toOwnedSlice(allocator);
         }
+        const is_ascii = subject.data.len == input.len;
+        var cursor: units.Cursor = .{ .data = input };
         var previous: usize = 0;
         var position: usize = 0;
         while (position < subject.data.len) {
@@ -252,21 +281,52 @@ pub const CompiledRegex = struct {
                     position = self.re.advanceIndex(.{ .utf16 = subject.data }, position);
                     continue;
                 }
-                try appendPiece(&out, allocator, try units.range(allocator, input, previous, position));
+                const piece = if (is_ascii)
+                    try allocator.dupe(u8, input[previous..position])
+                else
+                    try units.rangeFromCursor(allocator, &cursor, position - previous);
+                try appendPiece(&out, allocator, piece);
                 if (out.items.len >= max) return out.toOwnedSlice(allocator);
-                previous = view.end;
                 for (1..self.re.groupCount() + 1) |i| {
-                    const text = if (view.slots[2 * i]) |start| try units.range(allocator, input, start, view.slots[2 * i + 1].?) else null;
+                    const text = if (view.slots[2 * i]) |start|
+                        try sliceFromCursor(allocator, input, cursor, position, start, view.slots[2 * i + 1].?, is_ascii)
+                    else
+                        null;
                     try appendPiece(&out, allocator, text);
                     if (out.items.len >= max) return out.toOwnedSlice(allocator);
                 }
+                if (!is_ascii) cursor.skip(view.end - position);
+                previous = view.end;
                 position = previous;
             } else position = self.re.advanceIndex(.{ .utf16 = subject.data }, position);
         }
-        try appendPiece(&out, allocator, try units.range(allocator, input, previous, subject.data.len));
+        const tail = if (is_ascii)
+            try allocator.dupe(u8, input[previous..])
+        else
+            try units.rangeFromCursor(allocator, &cursor, subject.data.len - previous);
+        try appendPiece(&out, allocator, tail);
         return out.toOwnedSlice(allocator);
     }
 };
+
+fn sliceFromCursor(
+    allocator: Allocator,
+    input: []const u8,
+    base_cursor: units.Cursor,
+    base_u16: usize,
+    start: usize,
+    end: usize,
+    is_ascii: bool,
+) ![]u8 {
+    if (end <= start) return allocator.alloc(u8, 0);
+    if (is_ascii) return allocator.dupe(u8, input[start..end]);
+    if (start >= base_u16) {
+        var c = base_cursor;
+        c.skip(start - base_u16);
+        return units.rangeFromCursor(allocator, &c, end - start);
+    }
+    return units.range(allocator, input, start, end);
+}
 
 fn appendPiece(out: *std.ArrayList(?[]u8), allocator: Allocator, text: ?[]u8) !void {
     errdefer if (text) |owned| allocator.free(owned);
@@ -281,7 +341,7 @@ pub fn freeMatches(allocator: Allocator, matches: []DetailedMatch) void {
     allocator.free(matches);
 }
 
-fn expand(out: *units.Builder, template: []const u8, found: DetailedMatch) !void {
+fn expand(out: *units.Builder, template: []const u8, found: DetailedMatch, input_u16_len: usize, is_ascii: bool) !void {
     var i: usize = 0;
     var literal: usize = 0;
     while (i < template.len) {
@@ -297,12 +357,20 @@ fn expand(out: *units.Builder, template: []const u8, found: DetailedMatch) !void
             '$' => value = "$",
             '&' => value = found.match,
             '`' => {
-                owned = try units.range(out.allocator, found.input, 0, found.index);
-                value = owned;
+                if (is_ascii) {
+                    value = found.input[0..found.index];
+                } else {
+                    owned = try units.range(out.allocator, found.input, 0, found.index);
+                    value = owned;
+                }
             },
             '\'' => {
-                owned = try units.range(out.allocator, found.input, found.end, utf16.lengthUtf16(found.input));
-                value = owned;
+                if (is_ascii) {
+                    value = found.input[found.end..];
+                } else {
+                    owned = try units.range(out.allocator, found.input, found.end, input_u16_len);
+                    value = owned;
+                }
             },
             '0'...'9' => {
                 var number: usize = template[i + 1] - '0';
@@ -342,29 +410,168 @@ pub fn replaceAllLiteral(allocator: Allocator, input: []const u8, needle: []cons
 fn replaceLiteralImpl(allocator: Allocator, input: []const u8, needle: []const u8, replacement: []const u8, all: bool) ![]u8 {
     var out: units.Builder = .{ .allocator = allocator };
     defer out.deinit();
+    var no_captures: [0]?[]u8 = .{};
+    var no_indices: [0]?[2]usize = .{};
+    var no_names: [0]NamedCapture = .{};
+
+    const is_ascii = units.isAscii(input);
+    if (is_ascii) {
+        const len = input.len;
+        if (needle.len > 0 and !units.isAscii(needle)) {
+            return allocator.dupe(u8, input);
+        }
+        var previous: usize = 0;
+        var position: usize = 0;
+        while (position <= len) {
+            const start = if (needle.len == 0)
+                position
+            else
+                std.mem.indexOfPos(u8, input, position, needle) orelse break;
+            try out.list.appendSlice(allocator, input[previous..start]);
+            const end = start + needle.len;
+            try expand(&out, replacement, .{
+                .match = @constCast(input[start..end]),
+                .captures = &no_captures,
+                .indices = &no_indices,
+                .named_groups = &no_names,
+                .index = start,
+                .end = end,
+                .input = input,
+                .allocator = allocator,
+            }, len, true);
+            previous = end;
+            if (!all or (previous == len and needle.len == 0)) break;
+            position = previous + @intFromBool(needle.len == 0);
+        }
+        try out.list.appendSlice(allocator, input[previous..]);
+        return out.finish();
+    }
+
     const len = utf16.lengthUtf16(input);
     const needle_len = utf16.lengthUtf16(needle);
+
+    if (needle.len > 0 and std.unicode.utf8ValidateSlice(input) and std.unicode.utf8ValidateSlice(needle)) {
+        var prev_byte: usize = 0;
+        var prev_u16: usize = 0;
+        while (prev_byte <= input.len) {
+            const found_byte = std.mem.indexOfPos(u8, input, prev_byte, needle) orelse break;
+            const gap = input[prev_byte..found_byte];
+            const start_u16 = prev_u16 + utf16.lengthUtf16(gap);
+            try out.appendString(gap);
+            const end_u16 = start_u16 + needle_len;
+            try expand(&out, replacement, .{
+                .match = @constCast(needle),
+                .captures = &no_captures,
+                .indices = &no_indices,
+                .named_groups = &no_names,
+                .index = start_u16,
+                .end = end_u16,
+                .input = input,
+                .allocator = allocator,
+            }, len, false);
+            prev_byte = found_byte + needle.len;
+            prev_u16 = end_u16;
+            if (!all) break;
+        }
+        try out.appendString(input[prev_byte..]);
+        return out.finish();
+    }
+
+    var prev_cursor: units.Cursor = .{ .data = input };
+    var scan_cursor: units.Cursor = .{ .data = input };
     var previous: usize = 0;
     var position: usize = 0;
     while (position <= len) {
-        const index = search.indexOf(input, needle, @intCast(position));
-        if (index < 0) break;
-        const start: usize = @intCast(index);
-        const prefix = try units.range(allocator, input, previous, start);
-        defer allocator.free(prefix);
-        try out.appendString(prefix);
-        var no_captures: [0]?[]u8 = .{};
-        var no_indices: [0]?[2]usize = .{};
-        var no_names: [0]NamedCapture = .{};
-        const matched = try units.range(allocator, input, start, start + needle_len);
+        var found_start: ?usize = null;
+        if (needle_len == 0) {
+            found_start = position;
+        } else {
+            while (position < len) : (position += 1) {
+                if (units.matches(scan_cursor, needle)) {
+                    found_start = position;
+                    break;
+                }
+                _ = scan_cursor.next();
+            }
+        }
+        const start = found_start orelse break;
+        try units.appendRangeFromCursor(&out, &prev_cursor, start - previous);
+        const matched = try units.rangeFromCursor(allocator, &prev_cursor, needle_len);
         defer allocator.free(matched);
-        try expand(&out, replacement, .{ .match = matched, .captures = &no_captures, .indices = &no_indices, .named_groups = &no_names, .index = start, .end = start + needle_len, .input = input, .allocator = allocator });
-        previous = start + needle_len;
-        if (!all or previous == len and needle_len == 0) break;
-        position = previous + @intFromBool(needle_len == 0);
+        const end = start + needle_len;
+        try expand(&out, replacement, .{
+            .match = matched,
+            .captures = &no_captures,
+            .indices = &no_indices,
+            .named_groups = &no_names,
+            .index = start,
+            .end = end,
+            .input = input,
+            .allocator = allocator,
+        }, len, false);
+        previous = end;
+        if (!all or (previous == len and needle_len == 0)) break;
+        if (needle_len == 0) {
+            position = previous + 1;
+            _ = scan_cursor.next();
+        } else {
+            position = previous;
+            scan_cursor = prev_cursor;
+        }
     }
-    const suffix = try units.range(allocator, input, previous, len);
-    defer allocator.free(suffix);
-    try out.appendString(suffix);
+    try units.appendRangeFromCursor(&out, &prev_cursor, len - previous);
     return out.finish();
+}
+
+test "CompiledRegex.replace, split, matchAll and replaceAllLiteral with many matches (O(N), 0 leaks)" {
+    const allocator = std.testing.allocator;
+
+    // Build a string with 500 matches (ASCII and Unicode)
+    var ascii_in: std.ArrayList(u8) = .empty;
+    defer ascii_in.deinit(allocator);
+    for (0..500) |_| try ascii_in.appendSlice(allocator, "ab,");
+
+    var re_g = try CompiledRegex.compile(allocator, "ab", "g");
+    defer re_g.deinit();
+
+    const r1 = try re_g.replace(ascii_in.items, "XY");
+    defer allocator.free(r1);
+    try std.testing.expectEqual(@as(usize, 1500), r1.len);
+    try std.testing.expect(std.mem.startsWith(u8, r1, "XY,XY,XY,"));
+
+    var re_sep = try CompiledRegex.compile(allocator, ",", "");
+    defer re_sep.deinit();
+    const parts = try re_sep.split(ascii_in.items, null);
+    defer freeSplit(allocator, parts);
+    try std.testing.expectEqual(@as(usize, 501), parts.len);
+    try std.testing.expectEqualStrings("ab", parts[0].?);
+    try std.testing.expectEqualStrings("", parts[500].?);
+
+    const lit = try replaceAllLiteral(allocator, ascii_in.items, "ab", "[$&]");
+    defer allocator.free(lit);
+    try std.testing.expectEqual(@as(usize, 2500), lit.len);
+    try std.testing.expect(std.mem.startsWith(u8, lit, "[ab],[ab],"));
+
+    // Non-ASCII with astral emoji + $' and $` expansion
+    const uni = "a😀b😀c😀";
+    const uni_lit = try replaceAllLiteral(allocator, uni, "😀", "-");
+    defer allocator.free(uni_lit);
+    try std.testing.expectEqualStrings("a-b-c-", uni_lit);
+
+    var re_uni = try CompiledRegex.compile(allocator, "(😀)", "g");
+    defer re_uni.deinit();
+    const uni_rep = try re_uni.replace(uni, "[$1|$']");
+    defer allocator.free(uni_rep);
+    try std.testing.expectEqualStrings("a[😀|b😀c😀]b[😀|c😀]c[😀|]", uni_rep);
+
+    const uni_parts = try re_uni.split(uni, null);
+    defer freeSplit(allocator, uni_parts);
+    try std.testing.expectEqual(@as(usize, 7), uni_parts.len);
+    try std.testing.expectEqualStrings("a", uni_parts[0].?);
+    try std.testing.expectEqualStrings("😀", uni_parts[1].?);
+    try std.testing.expectEqualStrings("b", uni_parts[2].?);
+    try std.testing.expectEqualStrings("😀", uni_parts[3].?);
+    try std.testing.expectEqualStrings("c", uni_parts[4].?);
+    try std.testing.expectEqualStrings("😀", uni_parts[5].?);
+    try std.testing.expectEqualStrings("", uni_parts[6].?);
 }

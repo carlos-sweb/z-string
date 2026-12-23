@@ -443,7 +443,8 @@ test "splitRegex: invalid pattern falls back to the whole string" {
 fn copyLegacyMatch(allocator: Allocator, str: []const u8, m: zregex.MatchResult) !MatchArray {
     const matched = try allocator.dupe(u8, m.group(str));
     errdefer allocator.free(matched);
-    const groups = try allocator.alloc(?[]const u8, 15);
+    const group_count = if (m.captures.len > 1) m.captures.len - 1 else 0;
+    const groups = try allocator.alloc(?[]const u8, group_count);
     @memset(groups, null);
     errdefer {
         for (groups) |g| if (g) |text| allocator.free(text);

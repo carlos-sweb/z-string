@@ -3,6 +3,21 @@ const std = @import("std");
 const utf16 = @import("../core/utf16.zig");
 const Allocator = std.mem.Allocator;
 
+inline fn fillAsciiPad(dst: []u8, pad: []const u8) void {
+    if (pad.len == 1) {
+        @memset(dst, pad[0]);
+        return;
+    }
+    const first = @min(pad.len, dst.len);
+    @memcpy(dst[0..first], pad[0..first]);
+    var filled: usize = first;
+    while (filled < dst.len) {
+        const chunk = @min(filled, dst.len - filled);
+        @memcpy(dst[filled .. filled + chunk], dst[0..chunk]);
+        filled += chunk;
+    }
+}
+
 /// String.prototype.padStart(targetLength, padString)
 /// Spec: https://tc39.es/ecma262/#sec-string.prototype.padstart
 ///
@@ -18,9 +33,18 @@ const Allocator = std.mem.Allocator;
 pub fn padStart(allocator: Allocator, str: []const u8, targetLength: isize, padString: ?[]const u8) ![]u8 {
     if (targetLength <= 0) return allocator.dupe(u8, str);
     const target: usize = @intCast(targetLength);
-    const length = utf16.lengthUtf16(str);
     const pad = padString orelse " ";
-    if (length >= target or pad.len == 0) return allocator.dupe(u8, str);
+    if (pad.len == 0) return allocator.dupe(u8, str);
+    if (units.isAscii(str) and units.isAscii(pad)) {
+        if (str.len >= target) return allocator.dupe(u8, str);
+        const needed = target - str.len;
+        const out = try allocator.alloc(u8, target);
+        fillAsciiPad(out[0..needed], pad);
+        @memcpy(out[needed..], str);
+        return out;
+    }
+    const length = utf16.lengthUtf16(str);
+    if (length >= target) return allocator.dupe(u8, str);
     const pad_length = utf16.lengthUtf16(pad);
     if (pad_length == 0) return allocator.dupe(u8, str);
     const needed = target - length;
@@ -63,9 +87,17 @@ pub fn padStart(allocator: Allocator, str: []const u8, targetLength: isize, padS
 pub fn padEnd(allocator: Allocator, str: []const u8, targetLength: isize, padString: ?[]const u8) ![]u8 {
     if (targetLength <= 0) return allocator.dupe(u8, str);
     const target: usize = @intCast(targetLength);
-    const length = utf16.lengthUtf16(str);
     const pad = padString orelse " ";
-    if (length >= target or pad.len == 0) return allocator.dupe(u8, str);
+    if (pad.len == 0) return allocator.dupe(u8, str);
+    if (units.isAscii(str) and units.isAscii(pad)) {
+        if (str.len >= target) return allocator.dupe(u8, str);
+        const out = try allocator.alloc(u8, target);
+        @memcpy(out[0..str.len], str);
+        fillAsciiPad(out[str.len..], pad);
+        return out;
+    }
+    const length = utf16.lengthUtf16(str);
+    if (length >= target) return allocator.dupe(u8, str);
     const pad_length = utf16.lengthUtf16(pad);
     if (pad_length == 0) return allocator.dupe(u8, str);
     const needed = target - length;

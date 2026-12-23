@@ -55,16 +55,19 @@ pub fn lastIndexOf(str: []const u8, search: []const u8, position: ?isize) isize 
     const len = if (ascii) str.len else utf16.lengthUtf16(str);
     const stop: usize = if (position) |p| @intCast(@max(0, @min(p, @as(isize, @intCast(len))))) else len;
     if (search.len == 0) return @intCast(stop);
-    var found: isize = -1;
     if (ascii) {
-        var pos: usize = 0;
-        while (std.mem.indexOfPos(u8, str, pos, search)) |i| {
-            if (i > stop) break;
-            found = @intCast(i);
-            pos = i + 1;
-        }
-        return found;
+        const end = @min(str.len, stop +| search.len);
+        return if (std.mem.lastIndexOf(u8, str[0..end], search)) |i| @intCast(i) else -1;
     }
+    if (std.unicode.utf8ValidateSlice(str) and std.unicode.utf8ValidateSlice(search)) {
+        const boundary = utf16.utf16IndexToBytePos(str, stop) catch return -1;
+        // A complete UTF-8 code point cannot start at the low half of a surrogate pair,
+        // so boundary.byte_index is the largest valid match start <= UTF-16 index `stop`.
+        const end = @min(str.len, boundary.byte_index +| search.len);
+        const found_byte = std.mem.lastIndexOf(u8, str[0..end], search) orelse return -1;
+        return @intCast(utf16.byteIndexToUtf16(str, found_byte) catch return -1);
+    }
+    var found: isize = -1;
     var cursor: units.Cursor = .{ .data = str };
     var i: usize = 0;
     while (i <= stop and i < len) : (i += 1) {

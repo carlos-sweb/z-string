@@ -18,6 +18,15 @@ const Allocator = std.mem.Allocator;
 ///   slice("hello", -2, null) -> "lo"
 ///   slice("hello", 3, 1) -> "" (start > end)
 pub fn slice(allocator: Allocator, str: []const u8, start: isize, end: ?isize) ![]u8 {
+    if (units.isAscii(str)) {
+        const len_signed: isize = @intCast(str.len);
+        const real_start: isize = if (start < 0) @max(0, len_signed + start) else @min(start, len_signed);
+        const raw_end: isize = end orelse len_signed;
+        const real_end: isize = if (raw_end < 0) @max(0, len_signed + raw_end) else @min(raw_end, len_signed);
+        if (real_start >= real_end) return allocator.alloc(u8, 0);
+        return allocator.dupe(u8, str[@intCast(real_start)..@intCast(real_end)]);
+    }
+
     const len = utf16.lengthUtf16(str);
     const len_signed: isize = @intCast(len);
 
@@ -45,20 +54,17 @@ pub fn slice(allocator: Allocator, str: []const u8, start: isize, end: ?isize) !
     const start_usize: usize = @intCast(real_start);
     const end_usize: usize = @intCast(real_end);
 
-    // Convert UTF-16 indices to byte positions (+ which surrogate
-    // half, if either boundary lands on one).
+    // Convert UTF-16 start index to byte position, then advance end from start_pos
     const start_pos = utf16.utf16IndexToBytePos(str, start_usize) catch {
         return allocator.alloc(u8, 0);
     };
-    const end_pos = utf16.utf16IndexToBytePos(str, end_usize) catch {
-        return allocator.alloc(u8, 0);
-    };
-
-    // Common case: neither boundary splits an astral pair (both
-    // halves of a pair resolve to the SAME byte position -- see
-    // utf16IndexToBytePos) -- a plain byte-range copy is correct.
-    if (!start_pos.is_low_surrogate and !end_pos.is_low_surrogate) {
-        return allocator.dupe(u8, str[start_pos.byte_index..end_pos.byte_index]);
+    if (!start_pos.is_low_surrogate) {
+        const rel_end = utf16.utf16IndexToBytePos(str[start_pos.byte_index..], end_usize - start_usize) catch {
+            return allocator.alloc(u8, 0);
+        };
+        if (!rel_end.is_low_surrogate) {
+            return allocator.dupe(u8, str[start_pos.byte_index .. start_pos.byte_index + rel_end.byte_index]);
+        }
     }
 
     return units.range(allocator, str, start_usize, end_usize);
@@ -79,6 +85,19 @@ pub fn slice(allocator: Allocator, str: []const u8, start: isize, end: ?isize) !
 ///   substring("hello", -2, null) -> "hello" (negative treated as 0)
 ///   substring("hello", 3, 1) -> "el" (swapped to 1, 3)
 pub fn substring(allocator: Allocator, str: []const u8, start: isize, end: ?isize) ![]u8 {
+    if (units.isAscii(str)) {
+        const len_signed: isize = @intCast(str.len);
+        var real_start: isize = @max(0, @min(start, len_signed));
+        var real_end: isize = if (end) |e| @max(0, @min(e, len_signed)) else len_signed;
+        if (real_start > real_end) {
+            const temp = real_start;
+            real_start = real_end;
+            real_end = temp;
+        }
+        if (real_start == real_end) return allocator.alloc(u8, 0);
+        return allocator.dupe(u8, str[@intCast(real_start)..@intCast(real_end)]);
+    }
+
     const len = utf16.lengthUtf16(str);
     const len_signed: isize = @intCast(len);
 
@@ -98,21 +117,24 @@ pub fn substring(allocator: Allocator, str: []const u8, start: isize, end: ?isiz
         real_end = temp;
     }
 
+    if (real_start == real_end) {
+        return allocator.alloc(u8, 0);
+    }
+
     const start_usize: usize = @intCast(real_start);
     const end_usize: usize = @intCast(real_end);
 
-    // Convert UTF-16 indices to byte positions (+ which surrogate
-    // half, if either boundary lands on one) -- same reasoning as
-    // slice() above.
+    // Convert UTF-16 start index to byte position, then advance end from start_pos
     const start_pos = utf16.utf16IndexToBytePos(str, start_usize) catch {
         return allocator.alloc(u8, 0);
     };
-    const end_pos = utf16.utf16IndexToBytePos(str, end_usize) catch {
-        return allocator.alloc(u8, 0);
-    };
-
-    if (!start_pos.is_low_surrogate and !end_pos.is_low_surrogate) {
-        return allocator.dupe(u8, str[start_pos.byte_index..end_pos.byte_index]);
+    if (!start_pos.is_low_surrogate) {
+        const rel_end = utf16.utf16IndexToBytePos(str[start_pos.byte_index..], end_usize - start_usize) catch {
+            return allocator.alloc(u8, 0);
+        };
+        if (!rel_end.is_low_surrogate) {
+            return allocator.dupe(u8, str[start_pos.byte_index .. start_pos.byte_index + rel_end.byte_index]);
+        }
     }
 
     return units.range(allocator, str, start_usize, end_usize);
@@ -127,22 +149,27 @@ pub fn substring(allocator: Allocator, str: []const u8, start: isize, end: ?isiz
 ///   concat(allocator, "hello", &[_][]const u8{"world"}) -> "helloworld"
 ///   concat(allocator, "a", &[_][]const u8{"b", "c"}) -> "abc"
 pub fn concat(allocator: Allocator, str: []const u8, strings: []const []const u8) ![]u8 {
-    // Built incrementally (not a single precomputed-length buffer):
-    // z-string-surrogate-charat.md's boundary canonicalization can
-    // SHRINK the total length by 2 bytes at any join (a WTF-8 high+low
-    // surrogate pair merging into one real 4-byte UTF-8 sequence), so
-    // the final size isn't knowable up front.
+    // Pre-reserve upper-bound capacity: boundary surrogate merging only shrinks
+    // length (by 2 bytes per merged pair), so total_cap is always sufficient.
+    var total_cap: usize = str.len;
+    for (strings) |s| {
+        const sum = @addWithOverflow(total_cap, s.len);
+        if (sum[1] != 0) return error.OutOfMemory;
+        total_cap = sum[0];
+    }
+
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
-    try result.appendSlice(allocator, str);
+    try result.ensureTotalCapacityPrecise(allocator, total_cap);
+    result.appendSliceAssumeCapacity(str);
 
     for (strings) |s| {
         if (utf16.mergeSurrogateBoundary(result.items, s)) |merged| {
             result.items.len -= 3;
-            try result.appendSlice(allocator, &merged);
-            try result.appendSlice(allocator, s[3..]);
+            result.appendSliceAssumeCapacity(&merged);
+            result.appendSliceAssumeCapacity(s[3..]);
         } else {
-            try result.appendSlice(allocator, s);
+            result.appendSliceAssumeCapacity(s);
         }
     }
 
@@ -187,15 +214,14 @@ pub fn repeat(allocator: Allocator, str: []const u8, count: isize) ![]u8 {
     }
     const total_len = str.len * count_usize;
 
-    // Allocate result buffer
-    var result = try allocator.alloc(u8, total_len);
-    errdefer allocator.free(result);
-
-    // Copy the string count times
-    var i: usize = 0;
-    while (i < count_usize) : (i += 1) {
-        const start = i * str.len;
-        @memcpy(result[start .. start + str.len], str);
+    // Allocate result buffer and fill using exponential doubling
+    const result = try allocator.alloc(u8, total_len);
+    @memcpy(result[0..str.len], str);
+    var filled: usize = str.len;
+    while (filled < total_len) {
+        const chunk = @min(filled, total_len - filled);
+        @memcpy(result[filled .. filled + chunk], result[0..chunk]);
+        filled += chunk;
     }
 
     return result;

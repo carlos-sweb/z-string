@@ -205,9 +205,14 @@ pub const ZString = struct {
         return len;
     }
 
-    /// Returns the length without caching (for const self)
+    /// Returns the raw underlying UTF-8/WTF-8 byte slice.
+    pub inline fn bytes(self: *const ZString) []const u8 {
+        return self.data;
+    }
+
+    /// Returns the length without caching (for const self); reuses cache if populated
     pub fn lengthConst(self: ZString) usize {
-        return utf16.lengthUtf16(self.data);
+        return self.cached_utf16_length orelse utf16.lengthUtf16(self.data);
     }
 
     /// Returns the byte length of the underlying UTF-8 data
@@ -228,6 +233,7 @@ pub const ZString = struct {
 
     /// Checks pairing of UTF-16 surrogates, including WTF-8 pairs.
     pub fn isWellFormed(self: ZString) bool {
+        if (units.isAscii(self.data) or std.unicode.utf8ValidateSlice(self.data)) return true;
         var cursor: units.Cursor = .{ .data = self.data };
         while (cursor.next()) |unit| {
             if (!unit.valid) return false;

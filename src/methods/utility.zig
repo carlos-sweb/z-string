@@ -243,8 +243,20 @@ pub fn toWellFormed(allocator: Allocator, str: []const u8) ![]u8 {
 }
 
 pub fn raw(allocator: Allocator, segments: []const []const u8, substitutions: []const []const u8) ![]u8 {
+    var total_cap: usize = 0;
+    for (segments, 0..) |segment, i| {
+        const s1 = @addWithOverflow(total_cap, segment.len);
+        if (s1[1] != 0) return error.OutOfMemory;
+        total_cap = s1[0];
+        if (i + 1 < segments.len and i < substitutions.len) {
+            const s2 = @addWithOverflow(total_cap, substitutions[i].len);
+            if (s2[1] != 0) return error.OutOfMemory;
+            total_cap = s2[0];
+        }
+    }
     var out: units.Builder = .{ .allocator = allocator };
     defer out.deinit();
+    try out.list.ensureTotalCapacityPrecise(allocator, total_cap);
     for (segments, 0..) |segment, i| {
         try out.appendString(segment);
         if (i + 1 < segments.len and i < substitutions.len) try out.appendString(substitutions[i]);

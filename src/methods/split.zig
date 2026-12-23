@@ -78,6 +78,13 @@ pub fn split(allocator: Allocator, str: []const u8, separator: ?[]const u8, limi
                 break;
             }
 
+            if (cp_len == 1) {
+                const char = try allocator.dupe(u8, str[i .. i + 1]);
+                try appendAllocated(&result, allocator, char);
+                i += 1;
+                continue;
+            }
+
             if (cp_len == 4) {
                 // A 4-byte UTF-8 sequence always decodes to an astral
                 // codepoint -- split(""), unlike everything else in
@@ -85,8 +92,7 @@ pub fn split(allocator: Allocator, str: []const u8, separator: ?[]const u8, limi
                 // character is TWO parts here, not one (confirmed
                 // against Node: `"😀".split("")` is `["\ud83d",
                 // "\ude00"]`, length 2). A malformed continuation byte
-                // falls back to a verbatim single part, same as
-                // elsewhere in this module.
+                // emits a single byte, matching lengthUtf16/units.Cursor.
                 if (std.unicode.utf8Decode(str[i .. i + 4])) |codepoint| {
                     const adjusted = codepoint - 0x10000;
                     const high: u16 = 0xD800 + @as(u16, @intCast((adjusted >> 10) & 0x3FF));
@@ -100,18 +106,32 @@ pub fn split(allocator: Allocator, str: []const u8, separator: ?[]const u8, limi
                     }
                     i += 4;
                     continue;
-                } else |_| {}
+                } else |_| {
+                    const char = try allocator.dupe(u8, str[i .. i + 1]);
+                    try appendAllocated(&result, allocator, char);
+                    i += 1;
+                    continue;
+                }
             }
 
-            const char = try allocator.dupe(u8, str[i .. i + cp_len]);
+            // 2- or 3-byte sequence: validate UTF-8 (or 3-byte WTF-8 lone surrogate);
+            // malformed continuation bytes emit 1 byte to match lengthUtf16/units.Cursor.
+            const valid_seq = if (std.unicode.utf8Decode(str[i .. i + cp_len])) |_|
+                true
+            else |_|
+                (cp_len == 3 and utf16.decodeSurrogateWtf8(str[i .. i + 3]) != null);
+            const emit_len: usize = if (valid_seq) cp_len else 1;
+            const char = try allocator.dupe(u8, str[i .. i + emit_len]);
             try appendAllocated(&result, allocator, char);
 
-            i += cp_len;
+            i += emit_len;
         }
         return result.toOwnedSlice(allocator);
     }
 
-    if (!std.unicode.utf8ValidateSlice(str) or !std.unicode.utf8ValidateSlice(sep)) {
+    const both_valid_utf8 = (units.isAscii(str) or std.unicode.utf8ValidateSlice(str)) and
+        (units.isAscii(sep) or std.unicode.utf8ValidateSlice(sep));
+    if (!both_valid_utf8) {
         const sep_len = utf16.lengthUtf16(sep);
         var cursor: units.Cursor = .{ .data = str };
         var part: units.Builder = .{ .allocator = allocator };
@@ -127,36 +147,21 @@ pub fn split(allocator: Allocator, str: []const u8, separator: ?[]const u8, limi
         return result.toOwnedSlice(allocator);
     }
 
-    // Regular split with separator
-    var start_pos: usize = 0;
+    // Regular split with separator over valid UTF-8 using indexOfPos
     var search_pos: usize = 0;
-
-    while (search_pos <= str.len) {
-        // Check if we've reached the limit
+    while (true) {
         if (limit) |lim| {
             if (result.items.len >= lim) break;
         }
-
-        // Look for separator at current position
-        if (search_pos + sep.len <= str.len and
-            std.mem.eql(u8, str[search_pos .. search_pos + sep.len], sep))
-        {
-            // Found separator - add substring before it
-            const substring = try allocator.dupe(u8, str[start_pos..search_pos]);
+        if (std.mem.indexOfPos(u8, str, search_pos, sep)) |found| {
+            const substring = try allocator.dupe(u8, str[search_pos..found]);
             try appendAllocated(&result, allocator, substring);
-
-            // Move past the separator
-            search_pos += sep.len;
-            start_pos = search_pos;
+            search_pos = found + sep.len;
         } else {
-            search_pos += 1;
+            const substring = try allocator.dupe(u8, str[search_pos..]);
+            try appendAllocated(&result, allocator, substring);
+            break;
         }
-    }
-
-    // Add remaining substring if we haven't hit the limit
-    if (limit == null or result.items.len < limit.?) {
-        const substring = try allocator.dupe(u8, str[start_pos..]);
-        try appendAllocated(&result, allocator, substring);
     }
 
     return result.toOwnedSlice(allocator);

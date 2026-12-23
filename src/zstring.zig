@@ -50,13 +50,14 @@ pub const ZStringError = error{
 pub const version = .{
     .major = 0,
     .minor = 4,
-    .patch = 1,
+    .patch = 9,
 };
 
 // Tests - this runs all tests from submodules
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(ZString);
+    std.testing.refAllDecls(@import("core/units.zig"));
     std.testing.refAllDecls(utf16);
     std.testing.refAllDecls(access);
     std.testing.refAllDecls(search);
@@ -66,6 +67,8 @@ test {
     std.testing.refAllDecls(split);
     std.testing.refAllDecls(case);
     std.testing.refAllDecls(utility);
+    std.testing.refAllDecls(regex);
+    std.testing.refAllDecls(compiled_regex);
 }
 
 // Basic integration test

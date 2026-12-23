@@ -52,6 +52,10 @@ fn isWhitespace(codepoint: u21) bool {
     };
 }
 
+inline fn isAsciiWhitespace(b: u8) bool {
+    return b == ' ' or (b >= 0x09 and b <= 0x0D);
+}
+
 /// String.prototype.trim()
 /// Spec: https://tc39.es/ecma262/#sec-string.prototype.trim
 ///
@@ -68,15 +72,17 @@ pub fn trim(allocator: Allocator, str: []const u8) ![]u8 {
     }
 
     // Find first non-whitespace character
-    var start_byte: usize = 0;
     var i: usize = 0;
 
     while (i < str.len) {
-        const cp_len = std.unicode.utf8ByteSequenceLength(str[i]) catch {
-            // Invalid UTF-8, stop here
-            break;
-        };
+        const b = str[i];
+        if (b < 0x80) {
+            if (!isAsciiWhitespace(b)) break;
+            i += 1;
+            continue;
+        }
 
+        const cp_len = std.unicode.utf8ByteSequenceLength(b) catch break;
         if (i + cp_len > str.len) break;
 
         const codepoint = std.unicode.utf8Decode(str[i .. i + cp_len]) catch blk: {
@@ -84,10 +90,7 @@ pub fn trim(allocator: Allocator, str: []const u8) ![]u8 {
             break;
         };
 
-        if (!isWhitespace(codepoint)) {
-            start_byte = i;
-            break;
-        }
+        if (!isWhitespace(codepoint)) break;
 
         i += cp_len;
     }
@@ -97,11 +100,19 @@ pub fn trim(allocator: Allocator, str: []const u8) ![]u8 {
         return allocator.alloc(u8, 0);
     }
 
+    const start_byte = i;
+
     // Find last non-whitespace character (scan backwards)
-    var end_byte: usize = str.len;
     i = str.len;
 
     while (i > start_byte) {
+        const b = str[i - 1];
+        if (b < 0x80) {
+            if (!isAsciiWhitespace(b)) break;
+            i -= 1;
+            continue;
+        }
+
         // Scan backwards to find start of previous character
         var char_start = i - 1;
         while (char_start > start_byte and (str[char_start] & 0xC0) == 0x80) {
@@ -109,20 +120,19 @@ pub fn trim(allocator: Allocator, str: []const u8) ![]u8 {
         }
 
         const cp_len = std.unicode.utf8ByteSequenceLength(str[char_start]) catch break;
-        if (char_start + cp_len > str.len) break;
+        if (char_start + cp_len != i) break;
 
-        const codepoint = std.unicode.utf8Decode(str[char_start .. char_start + cp_len]) catch blk: {
+        const codepoint = std.unicode.utf8Decode(str[char_start..i]) catch blk: {
             if (cp_len == 3) if (utf16.decodeSurrogateWtf8(str[char_start..][0..3])) |cp| break :blk @as(u21, cp);
             break;
         };
 
-        if (!isWhitespace(codepoint)) {
-            end_byte = char_start + cp_len;
-            break;
-        }
+        if (!isWhitespace(codepoint)) break;
 
         i = char_start;
     }
+
+    const end_byte = i;
 
     // Return the trimmed string
     return allocator.dupe(u8, str[start_byte..end_byte]);
@@ -143,11 +153,17 @@ pub fn trimStart(allocator: Allocator, str: []const u8) ![]u8 {
     }
 
     // Find first non-whitespace character
-    var start_byte: usize = 0;
     var i: usize = 0;
 
     while (i < str.len) {
-        const cp_len = std.unicode.utf8ByteSequenceLength(str[i]) catch break;
+        const b = str[i];
+        if (b < 0x80) {
+            if (!isAsciiWhitespace(b)) break;
+            i += 1;
+            continue;
+        }
+
+        const cp_len = std.unicode.utf8ByteSequenceLength(b) catch break;
         if (i + cp_len > str.len) break;
 
         const codepoint = std.unicode.utf8Decode(str[i .. i + cp_len]) catch blk: {
@@ -155,10 +171,7 @@ pub fn trimStart(allocator: Allocator, str: []const u8) ![]u8 {
             break;
         };
 
-        if (!isWhitespace(codepoint)) {
-            start_byte = i;
-            break;
-        }
+        if (!isWhitespace(codepoint)) break;
 
         i += cp_len;
     }
@@ -169,7 +182,7 @@ pub fn trimStart(allocator: Allocator, str: []const u8) ![]u8 {
     }
 
     // Return from first non-whitespace to end
-    return allocator.dupe(u8, str[start_byte..]);
+    return allocator.dupe(u8, str[i..]);
 }
 
 /// Alias for trimStart()
@@ -190,10 +203,16 @@ pub fn trimEnd(allocator: Allocator, str: []const u8) ![]u8 {
     }
 
     // Find last non-whitespace character (scan backwards)
-    var end_byte: usize = str.len;
     var i: usize = str.len;
 
     while (i > 0) {
+        const b = str[i - 1];
+        if (b < 0x80) {
+            if (!isAsciiWhitespace(b)) break;
+            i -= 1;
+            continue;
+        }
+
         // Scan backwards to find start of previous character
         var char_start = i - 1;
         while (char_start > 0 and (str[char_start] & 0xC0) == 0x80) {
@@ -201,17 +220,14 @@ pub fn trimEnd(allocator: Allocator, str: []const u8) ![]u8 {
         }
 
         const cp_len = std.unicode.utf8ByteSequenceLength(str[char_start]) catch break;
-        if (char_start + cp_len > str.len) break;
+        if (char_start + cp_len != i) break;
 
-        const codepoint = std.unicode.utf8Decode(str[char_start .. char_start + cp_len]) catch blk: {
+        const codepoint = std.unicode.utf8Decode(str[char_start..i]) catch blk: {
             if (cp_len == 3) if (utf16.decodeSurrogateWtf8(str[char_start..][0..3])) |cp| break :blk @as(u21, cp);
             break;
         };
 
-        if (!isWhitespace(codepoint)) {
-            end_byte = char_start + cp_len;
-            break;
-        }
+        if (!isWhitespace(codepoint)) break;
 
         i = char_start;
     }
@@ -222,7 +238,7 @@ pub fn trimEnd(allocator: Allocator, str: []const u8) ![]u8 {
     }
 
     // Return from start to last non-whitespace
-    return allocator.dupe(u8, str[0..end_byte]);
+    return allocator.dupe(u8, str[0..i]);
 }
 
 /// Alias for trimEnd()

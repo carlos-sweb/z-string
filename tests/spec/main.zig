@@ -16,6 +16,7 @@ test {
     _ = @import("api_compatibility.zig");
     _ = @import("differential.zig");
     _ = @import("unicode_conformance.zig");
+    _ = @import("bugfix_perf_spec.zig");
 }
 
 test "spec - String.length property" {

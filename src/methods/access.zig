@@ -65,15 +65,17 @@ pub fn extractCodeUnit(allocator: Allocator, str: []const u8, byte_idx: usize, i
         return null;
     }
 
+    if (cp_len == 1) {
+        return try allocator.dupe(u8, str[byte_idx .. byte_idx + 1]);
+    }
+
     if (cp_len == 4) {
         // A 4-byte UTF-8 sequence always decodes to an astral
         // codepoint (U+10000-U+10FFFF) -- split it into just the
         // requested surrogate half. A malformed continuation byte
-        // (leading byte says 4, but the rest doesn't validate) falls
-        // back to a verbatim copy, same as any other invalid sequence
-        // elsewhere in this module.
+        // falls back to a single byte, matching lengthUtf16/units.Cursor.
         const codepoint = std.unicode.utf8Decode(str[byte_idx .. byte_idx + 4]) catch {
-            return try allocator.dupe(u8, str[byte_idx .. byte_idx + cp_len]);
+            return try allocator.dupe(u8, str[byte_idx .. byte_idx + 1]);
         };
         const adjusted = codepoint - 0x10000;
         const surrogate: u16 = if (is_low_surrogate)
@@ -85,7 +87,15 @@ pub fn extractCodeUnit(allocator: Allocator, str: []const u8, byte_idx: usize, i
         return result;
     }
 
-    // BMP char, or an existing lone WTF-8 surrogate -- copy verbatim.
+    // 2- or 3-byte sequence: validate UTF-8 (or 3-byte WTF-8 lone surrogate);
+    // malformed continuation bytes emit a single byte to match lengthUtf16/units.Cursor.
+    _ = std.unicode.utf8Decode(str[byte_idx .. byte_idx + cp_len]) catch {
+        if (cp_len == 3 and utf16.decodeSurrogateWtf8(str[byte_idx .. byte_idx + 3]) != null) {
+            return try allocator.dupe(u8, str[byte_idx .. byte_idx + 3]);
+        }
+        return try allocator.dupe(u8, str[byte_idx .. byte_idx + 1]);
+    };
+
     return try allocator.dupe(u8, str[byte_idx .. byte_idx + cp_len]);
 }
 

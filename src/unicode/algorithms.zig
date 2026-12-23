@@ -16,6 +16,7 @@ pub fn lookup(comptime T: type, table: []const T, cp: u21) ?T {
 }
 
 pub fn combiningClass(cp: u21) u8 {
+    if (cp < 0x300) return 0;
     return if (lookup(data.Combining, &data.combining, cp)) |entry| entry.value else 0;
 }
 
@@ -38,6 +39,12 @@ pub fn isCaseIgnorable(cp: u21) bool {
 
 /// Maximum recursive expansion is 18 code points in the pinned Unicode data.
 pub fn decompose(cp: u21, compatibility: bool, buffer: *[18]u21, len: *usize) void {
+    if (cp < 0x80) {
+        std.debug.assert(len.* < buffer.len);
+        buffer[len.*] = cp;
+        len.* += 1;
+        return;
+    }
     if (cp >= 0xac00 and cp < 0xac00 + 11172) {
         const index = cp - 0xac00;
         buffer[len.*] = 0x1100 + index / 588;
